@@ -1,0 +1,181 @@
+# docker-compose.yml
+
+services:
+  pd:
+    image: pingcap/pd:v8.5.2
+    command:
+      - --name=pd
+      - --client-urls=http://0.0.0.0:2379
+      - --peer-urls=http://0.0.0.0:2380
+      - --advertise-client-urls=http://pd:2379
+      - --advertise-peer-urls=http://pd:2380
+      - --initial-cluster=pd=http://pd:2380
+      - --log-file=
+    restart: on-failure
+    networks: [appnet]
+
+  tikv:
+    image: pingcap/tikv:v8.5.2
+    command:
+      - --addr=0.0.0.0:20160
+      - --advertise-addr=tikv:20160
+      - --pd=pd:2379
+      - --log-file=
+    depends_on: [pd]
+    restart: on-failure
+    networks: [appnet]
+
+  tidb:
+    image: pingcap/tidb:v8.5.2
+    hostname: tidb
+    command:
+      - --store=tikv
+      - --path=pd:2379
+      - --advertise-address=tidb
+      - --log-file=
+    ports:
+      - "4000:4000"
+    depends_on: [tikv]
+    restart: on-failure
+    networks: [appnet]
+
+  db-init:
+    image: mysql:8.0
+    depends_on: [tidb]
+    volumes:
+      - ./db:/db:ro
+    entrypoint: >
+      sh -c "
+      echo '⏳ waiting for TiDB (mysqladmin ping)...' &&
+      until mysqladmin ping -h tidb -P 4000 -u root --silent; do sleep 2; done &&
+      echo '✅ TiDB is up, applying schema + seed' &&
+      mysql -h tidb -P 4000 -u root < /db/schema.sql &&
+      mysql -h tidb -P 4000 -u root < /db/seed.sql &&
+      echo '✅ DB init done'
+      "
+    restart: on-failure
+    networks: [appnet]
+
+  api:
+    build: ./api
+    environment:
+      DB_HOST: ${DB_HOST:-tidb}
+      DB_PORT: ${DB_PORT:-4000}
+      DB_USER: ${DB_USER:-root}
+      DB_PASSWORD: ${DB_PASSWORD:-}
+      DB_NAME: ${DB_NAME:-appdb}
+      PORT: ${PORT:-3000}
+      KAFKA_BROKERS: ${KAFKA_BROKERS:-kafka:9092}
+      KAFKA_TOPIC_USERS: ${KAFKA_TOPIC_USERS:-users}
+    ports:
+      - "3000:3000"
+    depends_on:
+      - tidb
+      - db-init
+      - kafka
+    restart: on-failure
+    networks: [appnet]
+
+  web:
+    build: ./web
+    ports:
+      - "8080:80"
+    depends_on: [api]
+    restart: on-failure
+    networks: [appnet]
+
+  kafka:
+    image: bitnami/kafka:3.7
+    environment:
+      - KAFKA_ENABLE_KRAFT=yes
+      - KAFKA_CFG_NODE_ID=1
+      - KAFKA_CFG_PROCESS_ROLES=broker,controller
+      - KAFKA_CFG_CONTROLLER_LISTENER_NAMES=CONTROLLER
+      - KAFKA_CFG_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093
+      - KAFKA_CFG_ADVERTISED_LISTENERS=PLAINTEXT://kafka:9092
+      - KAFKA_CFG_CONTROLLER_QUORUM_VOTERS=1@kafka:9093
+      - KAFKA_CFG_AUTO_CREATE_TOPICS_ENABLE=true
+      - ALLOW_PLAINTEXT_LISTENER=yes
+    ports: ["9092:9092"]
+    healthcheck:
+      test: ["CMD", "/opt/bitnami/kafka/bin/kafka-topics.sh", "--bootstrap-server", "localhost:9092", "--list"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: on-failure
+    networks: [appnet]
+
+  mq-consumer:
+    build: ./mq-consumer
+    environment:
+      - KAFKA_BROKERS=kafka:9092
+      - KAFKA_TOPIC_USERS=users
+    depends_on: [kafka]
+    restart: on-failure
+    networks: [appnet]
+
+  # ---- Stage 3 (CDC) ----
+  ticdc:
+    image: pingcap/ticdc:v8.5.2
+    command: >
+      /cdc server --addr=0.0.0.0:8300
+                  --advertise-addr=ticdc:8300
+                  --pd=http://pd:2379
+                  --data-dir=/tmp/cdc_data
+    depends_on: [pd, tikv, tidb]
+    networks: [appnet]
+    volumes:
+      - cdc_data:/tmp/cdc_data
+    restart: unless-stopped
+
+  cdc-task:
+    image: pingcap/ticdc:v8.5.2
+    depends_on:
+      kafka:
+        condition: service_healthy
+      ticdc:
+        condition: service_started
+    networks: [appnet]
+    volumes:
+      - ./cdc/changefeed.toml:/changefeed.toml:ro
+    command:
+      - sh
+      - -lc
+      - |
+        for i in $(seq 1 60); do
+          /cdc cli capture list --server=http://ticdc:8300 >/dev/null 2>&1 && break || sleep 1
+        done
+
+        /cdc cli changefeed create \
+          --server=http://ticdc:8300 \
+          --changefeed-id=appdb-cf \
+          --sink-uri="kafka://kafka:9092/tidb_cdc_appdb?protocol=open-protocol" \
+          --config=/changefeed.toml \
+          --no-confirm \
+        || /cdc cli changefeed update \
+          --server=http://ticdc:8300 \
+          --changefeed-id=appdb-cf \
+          --sink-uri="kafka://kafka:9092/tidb_cdc_appdb?protocol=open-protocol" \
+          --config=/changefeed.toml
+
+        tail -f /dev/null
+
+  cdc-consumer:
+    build: ./cdc-consumer
+    environment:
+      - KAFKA_BROKERS=kafka:9092
+      - KAFKA_TOPIC_CDC=tidb_cdc_appdb
+      - KAFKA_GROUP_ID=cdc-consumer-group
+    depends_on:
+      kafka:
+        condition: service_healthy
+      ticdc:
+        condition: service_started
+    restart: on-failure
+    networks: [appnet]
+
+networks:
+  appnet: {}
+
+volumes:
+  cdc_data: {}

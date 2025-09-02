@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>TiDB Demo – Stage 1 (Auth + Tokens)</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <style>
+      body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; margin: 20px; }
+      h1 { margin-bottom: 0.25rem; }
+      .muted { color: #666; margin-top: 0; }
+      form, .card { border: 1px solid #ddd; border-radius: 8px; padding: 16px; margin: 12px 0; }
+      input { padding: 8px; width: 260px; }
+      button { padding: 8px 14px; cursor: pointer; }
+      code { background: #f6f6f6; padding: 2px 4px; border-radius: 4px; }
+      table { border-collapse: collapse; width: 100%; margin-top: 8px; }
+      th, td { border-bottom: 1px solid #eee; text-align: left; padding: 8px; }
+      .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+      .error { color: #b00; }
+      .ok { color: #0a0; }
+      .kv { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    </style>
+  </head>
+  <body>
+    <h1>TiDB Demo</h1>
+    <p class="muted">Minimal website + REST API + TiDB with login & token management.</p>
+
+    <div class="card">
+      <div class="row">
+        <strong>Health:</strong>
+        <button id="btn-health">Check</button>
+        <span id="health-status"></span>
+      </div>
+      <small>Calls <code>GET /health</code> (runs <code>SELECT 1</code>).</small>
+    </div>
+
+    <form id="form-login">
+      <h3>Login</h3>
+      <div class="row">
+        <input type="email" id="login-email" placeholder="demo@example.com" required />
+        <input type="password" id="login-password" placeholder="demo123" required />
+        <button type="submit">Sign in</button>
+      </div>
+      <small>Posts to <code>POST /auth/login</code>. On success, stores a token and uses it for authenticated requests.</small>
+      <div id="login-result"></div>
+    </form>
+
+    <div class="card">
+      <h3>Authenticated: /me</h3>
+      <div class="row">
+        <button id="btn-me">Who am I?</button>
+        <span id="me-result"></span>
+      </div>
+      <small>Sends <code>Authorization: Bearer &lt;token&gt;</code> header.</small>
+    </div>
+
+    <form id="form-create">
+      <h3>Create user (demo)</h3>
+      <div class="row">
+        <input type="email" id="email" placeholder="user@example.com" required />
+        <input type="password" id="password" placeholder="demo123" />
+        <button type="submit">Create</button>
+      </div>
+      <small>Calls <code>POST /api/users</code>. Password is optional; defaults to "demo123" if omitted.</small>
+      <div id="create-result"></div>
+    </form>
+
+    <div class="card">
+      <div class="row">
+        <h3 style="margin:0;">Users</h3>
+        <button id="btn-refresh" style="margin-left:auto;">Refresh</button>
+      </div>
+      <small>Calls <code>GET /api/users</code>.</small>
+      <div id="users"></div>
+    </div>
+
+    <script>
+      const TOKEN_KEY = 'demo_token';
+
+      function setToken(t) { localStorage.setItem(TOKEN_KEY, t); }
+      function getToken() { return localStorage.getItem(TOKEN_KEY) || ''; }
+      function clearToken() { localStorage.removeItem(TOKEN_KEY); }
+
+      function renderUsers(rows) {
+        if (!rows || !rows.length) return '<p class="muted">No users yet.</p>';
+        const head = '<tr><th>ID</th><th>Email</th><th>Created</th></tr>';
+        const body = rows.map(r => `<tr><td>${r.id}</td><td>${r.email}</td><td>${r.created_at}</td></tr>`).join('');
+        return `<table>${head}${body}</table>`;
+      }
+
+      async function checkHealth() {
+        const el = document.getElementById('health-status');
+        el.textContent = '…';
+        try {
+          const resp = await fetch('/health');
+          const data = await resp.json();
+          el.textContent = data.status === 'ok' ? '✅ OK' : '❌ ERROR';
+        } catch { el.textContent = '❌ ERROR'; }
+      }
+
+      async function listUsers() {
+        const container = document.getElementById('users');
+        container.innerHTML = 'Loading…';
+        try {
+          const resp = await fetch('/api/users');
+          const json = await resp.json();
+          container.innerHTML = renderUsers(json.data);
+        } catch {
+          container.innerHTML = `<p class="error">Failed to load users</p>`;
+        }
+      }
+
+      async function createUser(email, password) {
+        const resultEl = document.getElementById('create-result');
+        resultEl.textContent = '…';
+        try {
+          const resp = await fetch('/api/users', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email, password })
+          });
+          const json = await resp.json();
+          if (!resp.ok) throw new Error(json.error || 'Failed');
+          resultEl.innerHTML = `<span class="ok">Created:</span> <span class="kv">${json.data.email}</span> (id=${json.data.id})`;
+          await listUsers();
+        } catch (e) {
+          resultEl.innerHTML = `<span class="error">${e.message}</span>`;
+        }
+      }
+
+      async function login(email, password) {
+        const el = document.getElementById('login-result');
+        el.textContent = '…';
+        try {
+          // Minimal client-side validation
+          if (!email || !email.includes('@') || !password) {
+            throw new Error('Please provide both email and password');
+          }
+          const resp = await fetch('/auth/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email, password })
+          });
+          const json = await resp.json();
+          if (!resp.ok || !json.token) throw new Error(json.error || 'Login failed');
+          setToken(json.token);
+          el.innerHTML = `✅ Logged in as <span class="kv">${json.user.email}</span>. Token saved.`;
+        } catch (e) {
+          clearToken();
+          el.innerHTML = `<span class="error">${e.message}</span>`;
+        }
+      }
+
+      async function getMe() {
+        const target = document.getElementById('me-result');
+        const token = getToken();
+        if (!token) {
+          target.innerHTML = `<span class="error">No token. Please login first.</span>`;
+          return;
+        }
+        target.textContent = '…';
+        try {
+          const resp = await fetch('/me', {
+            headers: { 'Authorization': `Bearer ${token}` }
+          });
+          const json = await resp.json();
+          if (!resp.ok) throw new Error(json.error || 'Unauthorized');
+          target.innerHTML = `You are <span class="kv">${json.user.email}</span> (id=${json.user.id}).`;
+        } catch (e) {
+          target.innerHTML = `<span class="error">${e.message}</span>`;
+        }
+      }
+
+      // Wire up UI
+      document.getElementById('btn-health').addEventListener('click', checkHealth);
+      document.getElementById('btn-refresh').addEventListener('click', listUsers);
+      document.getElementById('form-create').addEventListener('submit', (e) => {
+        e.preventDefault();
+        const email = document.getElementById('email').value.trim();
+        const password = document.getElementById('password').value.trim();
+        if (email) createUser(email, password);
+      });
+      document.getElementById('form-login').addEventListener('submit', (e) => {
+        e.preventDefault();
+        const email = document.getElementById('login-email').value.trim();
+        const password = document.getElementById('login-password').value.trim();
+        login(email, password);
+      });
+      document.getElementById('btn-me').addEventListener('click', getMe);
+
+      // Initial load
+      checkHealth();
+      listUsers();
+    </script>
+  </body>
+</html>

@@ -1,0 +1,11 @@
+# cdc/changefeed.toml
+# Filter only our application database
+[filter]
+rules = ['appdb.*']   # capture all tables in appdb
+
+# Optional tuning (safe defaults)
+[mounter]
+worker-num = 4
+
+[sink]
+# Dispatcher can be left 'default' for open-protocol; topic defined by sink-uri
